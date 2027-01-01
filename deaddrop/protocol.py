@@ -2,9 +2,11 @@
 
 Wire format (``|``-separated, no spaces)::
 
-    uuid|short_key|payload_b64
+    v1|uuid|short_key|payload_b64
 
-- ``uuid``: per-message identifier (client-generated; retries append ``-N``)
+- ``v1``: envelope protocol version
+- ``uuid``: stable per-message identifier, reused across retry attempts so the
+  server can cache and replay replies idempotently
 - ``short_key``: one-time token (8-64 chars of ``[A-Za-z0-9_-]``) echoed in
   the reply so replies cannot be replayed against another request
 - ``payload_b64``: URL-safe base64 (unpadded) of the payload bytes. When
@@ -21,6 +23,7 @@ import base64
 import re
 from typing import Any
 
+ENVELOPE_VERSION = "v1"
 SEP = "|"
 MAX_CONTENT_LEN = 16384
 MAX_PAYLOAD_BYTES = 8192
@@ -45,16 +48,18 @@ def b64decode(text: str) -> bytes:
 
 
 def parse_message(content: str) -> dict[str, Any] | None:
-    """Parse ``uuid|short_key|payload_b64``. Returns None if malformed."""
+    """Parse ``v1|uuid|short_key|payload_b64``. Returns None if malformed."""
     if not isinstance(content, str):
         return None
     content = content.strip()
     if not content or len(content) > MAX_CONTENT_LEN:
         return None
     parts = content.split(SEP)
-    if len(parts) != 3:
+    if len(parts) != 4:
         return None
-    user_uuid, short_key, payload_b64 = parts
+    version, user_uuid, short_key, payload_b64 = parts
+    if version != ENVELOPE_VERSION:
+        return None
     if not USER_ID_RE.match(user_uuid):
         return None
     if not SHORT_KEY_RE.match(short_key):
@@ -82,7 +87,10 @@ def build_message(user_uuid: str, short_key: str, payload: bytes | str) -> str:
         raise TypeError("payload must be bytes or str")
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("payload too large")
-    content = f"{user_uuid}{SEP}{short_key}{SEP}{b64encode(bytes(payload))}"
+    content = (
+        f"{ENVELOPE_VERSION}{SEP}{user_uuid}{SEP}{short_key}{SEP}"
+        f"{b64encode(bytes(payload))}"
+    )
     parsed = parse_message(content)
     if parsed is None:
         raise ValueError("invalid message fields")

@@ -11,6 +11,7 @@ class TestEnvelope(unittest.TestCase):
         for payload in (b"hello", "héllo 🌍", b"\x00\x01\xff"):
             with self.subTest(payload=payload):
                 content = protocol.build_message(UUID, KEY, payload)
+                self.assertTrue(content.startswith("v1|"))
                 parsed = protocol.parse_message(content)
                 self.assertIsNotNone(parsed)
                 expected = payload.encode() if isinstance(payload, str) else payload
@@ -29,12 +30,14 @@ class TestEnvelope(unittest.TestCase):
             "",
             "a|b",
             f"{UUID}|{KEY}",
-            f"{UUID}|{KEY}|{good_b64}|extra",
-            f"{UUID}||{good_b64}",
-            f"{UUID}|short|{good_b64}",
-            f"bad uuid|{KEY}|{good_b64}",
-            f"{UUID}|{KEY}|not valid b64!",
-            "x" * 20000 + f"|{KEY}|{good_b64}",
+            f"v1|{UUID}|{KEY}|{good_b64}|extra",
+            f"v2|{UUID}|{KEY}|{good_b64}",
+            f"{UUID}|{KEY}|{good_b64}",
+            f"v1|{UUID}||{good_b64}",
+            f"v1|{UUID}|short|{good_b64}",
+            f"v1|bad uuid|{KEY}|{good_b64}",
+            f"v1|{UUID}|{KEY}|not valid b64!",
+            "v1|" + "x" * 20000 + f"|{KEY}|{good_b64}",
             None,
             123,
         ]:

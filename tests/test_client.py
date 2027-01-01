@@ -151,12 +151,32 @@ class TestClient(unittest.TestCase):
         stored = json.loads(self.data_file.read_text())
         self.assertIn("msg-1", stored["burned_requests"])
         record = stored["received_messages"]["msg-1"]
-        self.assertEqual(
-            protocol.b64decode(record["payload_b64"]), b"pong:ping"
-        )
+        # Decrypted reply content is not retained by default.
+        self.assertNotIn("payload_b64", record)
+        self.assertEqual(record["attempt_number"], 1)
+        self.assertEqual(record["user_uuid"], "msg-1")
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
                 client.send_text("again", message_id="msg-1")
+
+    def test_retain_replies_opt_in(self):
+        self.env.write_text(self.env.read_text() + "DEADDROP_RETAIN_REPLIES=true\n")
+        with mock.patch.dict(os.environ, {"DEADDROP_RETAIN_REPLIES": "true"}, clear=False):
+            client = DeadDropClient(
+                debug=False,
+                env_file=self.env,
+                config_file=self.config,
+                data_file=self.data_file,
+                retries=1,
+                timeout=2,
+            )
+        relay = FakeRelay(self._responder())
+        with mock.patch.object(client_mod.websockets, "connect", return_value=relay), \
+             mock.patch.dict(os.environ, {"DEADDROP_RETAIN_REPLIES": "true"}, clear=False):
+            self.assertEqual(client.send_text("ping", message_id="msg-1b"), "pong:ping")
+        stored = json.loads(self.data_file.read_text())
+        record = stored["received_messages"]["msg-1b"]
+        self.assertEqual(protocol.b64decode(record["payload_b64"]), b"pong:ping")
 
     def test_plaintext_roundtrip(self):
         self._write_env(encrypt=False)
@@ -209,9 +229,44 @@ class TestClient(unittest.TestCase):
              mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(client.send_text("ping", message_id="msg-5"), "pong:ping")
         self.assertEqual(len(seen), 2)
+        # Logical UUID stays stable so the server can replay idempotently;
+        # only the one-time short key rotates.
         self.assertEqual(seen[0][0], "msg-5")
-        self.assertEqual(seen[1][0], "msg-5-2")
+        self.assertEqual(seen[1][0], "msg-5")
         self.assertNotEqual(seen[0][1], seen[1][1])
+
+    def test_invalid_encrypt_value_raises(self):
+        with mock.patch.dict(os.environ, {"DEADDROP_ENCRYPT": "enabled"}, clear=False):
+            with self.assertRaises(ValueError):
+                DeadDropClient(
+                    env_file=self.env,
+                    config_file=self.config,
+                    data_file=self.data_file,
+                )
+
+    def test_invalid_existing_key_is_not_replaced(self):
+        bad = "z" * 64
+        self.env.write_text(
+            f"CLIENT_PRIVATE_KEY={bad}\nSERVER_PUBLIC_KEY={self.server_key.public_key.hex()}\n"
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                DeadDropClient(
+                    env_file=self.env,
+                    config_file=self.config,
+                    data_file=self.data_file,
+                )
+        self.assertIn(f"CLIENT_PRIVATE_KEY={bad}", self.env.read_text())
+
+    def test_corrupt_state_file_fails_closed(self):
+        self.data_file.write_text("{not json")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                DeadDropClient(
+                    env_file=self.env,
+                    config_file=self.config,
+                    data_file=self.data_file,
+                )
 
     def test_missing_server_key_raises_after_writing_client_keys(self):
         self.env.write_text(f"CLIENT_PRIVATE_KEY={self.client_key.hex()}\n")

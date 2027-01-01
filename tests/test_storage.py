@@ -42,20 +42,70 @@ class TestStorage(unittest.TestCase):
             p.write_text("[1,2,3]")
             self.assertEqual(storage.JsonStore(p, dict).data, {})
 
-    def test_relay_health(self):
-        data = {"bad_relays": ["wss://bad"], "relay_health": {}}
+    def test_relay_health_quarantine_expires_and_backs_off(self):
+        data = {
+            "bad_relays": ["wss://bad"],
+            "relay_health": {
+                "wss://bad": {"status": "bad", "reason": "old", "timestamp": 0}
+            },
+        }
         saved = []
+        clock = {"now": 42}
         health = storage.RelayHealth(
-            ["wss://a", "wss://bad"], data, save=lambda: saved.append(1), now=lambda: 42
+            ["wss://a", "wss://bad"],
+            data,
+            save=lambda: saved.append(1),
+            now=lambda: clock["now"],
+            quarantine_seconds=900,
+            max_quarantine_seconds=3600,
         )
+        # Legacy bad entry expires once timestamp + quarantine passes.
         self.assertEqual(health.get_healthy_relays(), ["wss://a"])
-        health.mark_relay_bad("wss://a", "connection refused")
+        self.assertTrue(health.is_bad("wss://bad"))
+        clock["now"] = 901
+        self.assertFalse(health.is_bad("wss://bad"))
         self.assertEqual(health.get_healthy_relays(), ["wss://a", "wss://bad"])
-        self.assertEqual(data["relay_health"]["wss://a"]["timestamp"], 42)
-        health.mark_relay_good("wss://bad")
+
+        clock["now"] = 1000
+        health.mark_relay_bad("wss://a", "connection refused")
+        self.assertTrue(health.is_bad("wss://a"))
+        self.assertEqual(data["relay_health"]["wss://a"]["timestamp"], 1000)
+        self.assertEqual(data["relay_health"]["wss://a"]["until"], 1900)
         self.assertEqual(health.get_healthy_relays(), ["wss://bad"])
-        self.assertEqual(data["bad_relays"], ["wss://a"])
+
+        # Quarantine expires automatically.
+        clock["now"] = 1901
+        self.assertFalse(health.is_bad("wss://a"))
+        self.assertEqual(health.get_healthy_relays(), ["wss://a", "wss://bad"])
+
+        # Second failure backs off exponentially (1800s).
+        health.mark_relay_bad("wss://a", "again")
+        entry = data["relay_health"]["wss://a"]
+        self.assertEqual(entry["failures"], 2)
+        self.assertEqual(entry["until"], 1901 + 1800)
+        health.mark_relay_good("wss://a")
+        self.assertEqual(data["relay_health"]["wss://a"]["status"], "good")
+        self.assertNotIn("wss://a", data["bad_relays"])
         self.assertTrue(saved)
+
+    def test_json_store_strict_fails_on_corrupt_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.json"
+            p.write_text("{corrupt")
+            with self.assertRaises(RuntimeError):
+                storage.JsonStore(p, dict, strict=True)
+            p.write_text("[1,2]")
+            with self.assertRaises(RuntimeError):
+                storage.JsonStore(p, dict, strict=True)
+
+    def test_parse_bool_env_is_strict(self):
+        self.assertTrue(storage.parse_bool_env("X", default=True, environ={}))
+        self.assertTrue(storage.parse_bool_env("X", default=False, environ={"X": " True "}))
+        self.assertFalse(storage.parse_bool_env("X", default=True, environ={"X": "off"}))
+        for bad in ("yes please", "enabled", "tru", "maybe"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    storage.parse_bool_env("X", default=True, environ={"X": bad})
 
     def test_notice_is_bad(self):
         self.assertTrue(storage.notice_is_bad("rate limit exceeded"))

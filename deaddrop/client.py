@@ -5,10 +5,11 @@ Synchronous API::
     client = DeadDropClient(debug=False, retries=2, timeout=60)
     reply = client.send_text("hello")
 
-Each call is a one-shot request/reply: a fresh ``uuid``/``short_key`` envelope
-is published on the relays, and the reply signed by the pinned server key and
-linked by ``e`` tag is returned. Payloads are encrypted to the peer key by
-default (``DEADDROP_ENCRYPT``).
+Each call is a one-shot request/reply: a stable logical ``uuid`` and a fresh
+one-time ``short_key`` envelope is published on the relays (retries keep the
+``uuid`` so the server can replay the cached reply idempotently), and the reply
+signed by the pinned server key and linked by ``e`` tag is returned. Payloads
+are encrypted to the peer key by default (``DEADDROP_ENCRYPT``).
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from nostr.key import PrivateKey
 
 from . import crypto, protocol
 from .nostr_verify import verify_event
-from .storage import JsonStore, RelayHealth, notice_is_bad, upsert_env
+from .storage import JsonStore, RelayHealth, notice_is_bad, parse_bool_env, upsert_env
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_FILE = BASE_DIR / ".env"
@@ -80,18 +81,31 @@ class DeadDropClient:
         with open(config_file, "r", encoding="utf-8") as fh:
             config = json.load(fh)
         self.relay_urls: list[str] = list(config["relays"])
-        self.encrypt = os.getenv("DEADDROP_ENCRYPT", "true").lower() in (
-            "true", "1", "yes", "on",
-        )
+        # Fail closed: an unrecognized value raises instead of silently
+        # publishing plaintext to public relays.
+        self.encrypt = parse_bool_env("DEADDROP_ENCRYPT", default=True)
+        # Decrypted replies are not retained on disk unless explicitly opted in.
+        self.retain_replies = parse_bool_env("DEADDROP_RETAIN_REPLIES", default=False)
 
     def _setup_keys(self) -> None:
         load_dotenv(self.env_file)
+        # Generate only when absent/empty; a malformed existing key is fatal
+        # so a typo can never silently rotate the client's identity.
         priv_hex = os.getenv("CLIENT_PRIVATE_KEY", "").strip()
-        if len(priv_hex) != 64:
+        if not priv_hex:
             self.debug("Generating a new client keypair")
             priv = PrivateKey()
         else:
-            priv = PrivateKey(bytes.fromhex(priv_hex))
+            if len(priv_hex) != 64:
+                raise ValueError(
+                    "CLIENT_PRIVATE_KEY is invalid (expected 64 hex chars); refusing to replace it"
+                )
+            try:
+                priv = PrivateKey(bytes.fromhex(priv_hex))
+            except Exception as exc:
+                raise ValueError(
+                    "CLIENT_PRIVATE_KEY is invalid; refusing to replace it"
+                ) from exc
         self.private_key = priv
         self.public_key = priv.public_key.hex()
         upsert_env(self.env_file, "CLIENT_PRIVATE_KEY", priv.hex())
@@ -112,6 +126,7 @@ class DeadDropClient:
                 "relay_health": {},
                 "bad_relays": [],
             },
+            strict=True,
         )
         for key, value in {
             "burned_requests": [],
@@ -161,15 +176,17 @@ class DeadDropClient:
         if base_id in self.data["burned_requests"]:
             raise ValueError(f"Message id already used: {base_id}")
 
-        self.data["burned_requests"].append(base_id)
+        JsonStore.append_capped(self.data["burned_requests"], base_id)
         self._save()
 
         for attempt in range(1, self.retries + 1):
-            attempt_uuid = base_id if attempt == 1 else f"{base_id}-{attempt}"
+            # The logical UUID stays stable across retries (so the server can
+            # replay a cached reply idempotently); only the one-time short key
+            # and Nostr event change per attempt.
             short_key = secrets.token_urlsafe(9)
             self.debug(f"Attempt {attempt}/{self.retries}")
             reply = asyncio.run(
-                self._attempt_request(base_id, attempt_uuid, short_key, text, attempt)
+                self._attempt_request(base_id, short_key, text, attempt)
             )
             if reply is not None:
                 return reply
@@ -217,22 +234,19 @@ class DeadDropClient:
     async def _attempt_request(
         self,
         base_id: str,
-        attempt_uuid: str,
         short_key: str,
         text: str,
         attempt_num: int,
     ) -> bytes | None:
         request_payload = self.encode_request_payload(text)
-        content = protocol.build_message(attempt_uuid, short_key, request_payload)
+        content = protocol.build_message(base_id, short_key, request_payload)
         event = self._create_event(content)
         self.debug(f"Publishing request {event.id[:12]}...")
 
         result: dict = {"found": False, "payload": None, "relay": None, "event_id": None}
         relays = self.relay_health.get_healthy_relays()
         tasks = [
-            self._roundtrip_relay(
-                url, event, attempt_uuid, short_key, result
-            )
+            self._roundtrip_relay(url, event, base_id, short_key, result)
             for url in relays
         ]
         try:
@@ -241,15 +255,22 @@ class DeadDropClient:
             self.debug("Global timeout reached")
 
         if result["found"]:
-            self.data["received_messages"][base_id] = {
-                "payload_b64": protocol.b64encode(result["payload"]),
+            record = {
                 "relay": result["relay"],
                 "timestamp": int(time.time()),
                 "response_event_id": result["event_id"],
                 "request_event_id": event.id,
-                "user_uuid": attempt_uuid,
+                "user_uuid": base_id,
                 "attempt_number": attempt_num,
             }
+            if self.retain_replies:
+                record["payload_b64"] = protocol.b64encode(result["payload"])
+            received = self.data["received_messages"]
+            received[base_id] = record
+            # Keep local metadata bounded.
+            while len(received) > protocol.DATA_LIST_CAP:
+                oldest = min(received, key=lambda k: received[k].get("timestamp", 0))
+                del received[oldest]
             self._save()
             return result["payload"]
         return None
@@ -258,7 +279,7 @@ class DeadDropClient:
         self,
         relay_url: str,
         event: Event,
-        attempt_uuid: str,
+        message_uuid: str,
         short_key: str,
         result: dict,
     ) -> None:
@@ -341,7 +362,7 @@ class DeadDropClient:
                             continue
                         payload = protocol.match_reply(
                             (reply_ev.get("content") or "").strip(),
-                            expected_uuid=attempt_uuid,
+                            expected_uuid=message_uuid,
                             expected_short_key=short_key,
                             created_at=reply_ev.get("created_at"),
                         )
@@ -389,7 +410,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         client = DeadDropClient(debug=args.debug, retries=args.retry, timeout=args.timeout)
         reply = client.send_text(message, message_id=args.id)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1)
     if reply is None:

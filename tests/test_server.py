@@ -127,7 +127,8 @@ class TestServer(unittest.TestCase):
 
             stored = json.loads(self.data_file.read_text())
             self.assertIn(req["id"], stored["processed_events"])
-            self.assertIn(req["content"], stored["burned_requests"])
+            self.assertIn(UUID, stored["completed"])
+            self.assertIsNotNone(stored["completed"][UUID]["reply_payload_b64"])
             self.assertIn(UUID, stored["replies"])
 
             # duplicate ignored
@@ -186,7 +187,8 @@ class TestServer(unittest.TestCase):
             req = self._request("hi")
             asyncio.run(server.handle_event(req))
             server.publish_event.assert_not_awaited()
-            self.assertIn(req["content"], server.data["burned_requests"])
+            self.assertIn(UUID, server.data["completed"])
+            self.assertIsNone(server.data["completed"][UUID]["reply_payload_b64"])
 
     def test_rejections(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -220,7 +222,91 @@ class TestServer(unittest.TestCase):
                     asyncio.run(server.handle_event(ev))
             server.publish_event.assert_not_awaited()
             # Malformed / wrong-author / undecryptable events are not burned.
-            self.assertNotIn(bad_cases["malformed"]["content"], server.data["burned_requests"])
+            self.assertNotIn(bad_cases["malformed"]["id"], server.data["processed_events"])
+
+    def test_retry_with_same_uuid_replays_cached_reply(self):
+        calls = []
+
+        def handler(payload, meta):
+            calls.append(meta["uuid"])
+            return f"processed:{payload}"
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            server = DeadDropServer(
+                env_file=self.env,
+                config_file=self.config,
+                data_file=self.data_file,
+                handler=handler,
+                debug=False,
+            )
+            server.publish_event = mock.AsyncMock(return_value=True)
+            req1 = self._request("ping")
+            asyncio.run(server.handle_event(req1))
+
+            # Retry: same logical UUID, fresh short key (and new event id).
+            key2 = "retryKey12345"
+            payload = crypto.seal(
+                self.client, self.server.public_key.hex(), "ping"
+            ).encode("ascii")
+            content2 = protocol.build_message(UUID, key2, payload)
+            req2 = sign_dict(self.client, content2, int(time.time()))
+            self.assertNotEqual(req1["id"], req2["id"])
+            asyncio.run(server.handle_event(req2))
+
+            self.assertEqual(calls, [UUID])  # handler ran once only
+            self.assertEqual(server.publish_event.await_count, 2)
+            replay_event = server.publish_event.await_args.args[0]
+            self.assertEqual(replay_event.tags, [["e", req2["id"]]])
+            parsed = protocol.parse_message(replay_event.content)
+            self.assertEqual(parsed["short_key"], key2)
+            self.assertEqual(parsed["user_uuid"], UUID)
+            reply = crypto.unseal(
+                self.client,
+                self.server.public_key.hex(),
+                parsed["payload"].decode("ascii"),
+            )
+            self.assertEqual(reply, "processed:ping")
+
+    def test_invalid_encrypt_value_raises(self):
+        self._write_env(encrypt=True)
+        self.env.write_text(self.env.read_text() + "DEADDROP_ENCRYPT=maybe\n")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            # load_dotenv does not override an existing env entry; clear it.
+            os.environ.pop("DEADDROP_ENCRYPT", None)
+        with mock.patch.dict(os.environ, {"DEADDROP_ENCRYPT": "maybe"}, clear=False):
+            with self.assertRaises(ValueError):
+                DeadDropServer(
+                    env_file=self.env,
+                    config_file=self.config,
+                    data_file=self.data_file,
+                    debug=False,
+                )
+
+    def test_invalid_existing_key_is_not_replaced(self):
+        bad = "z" * 64
+        self.env.write_text(
+            f"SERVER_PRIVATE_KEY={bad}\nCLIENT_PUBLIC_KEY={self.client.public_key.hex()}\n"
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                DeadDropServer(
+                    env_file=self.env,
+                    config_file=self.config,
+                    data_file=self.data_file,
+                    debug=False,
+                )
+        self.assertIn(f"SERVER_PRIVATE_KEY={bad}", self.env.read_text())
+
+    def test_corrupt_state_file_fails_closed(self):
+        self.data_file.write_text("{not json")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                DeadDropServer(
+                    env_file=self.env,
+                    config_file=self.config,
+                    data_file=self.data_file,
+                    debug=False,
+                )
 
     def test_missing_client_key_raises_after_writing_server_keys(self):
         self._write_env(encrypt=True, client_pub="")
