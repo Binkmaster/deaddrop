@@ -50,6 +50,16 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 NOHOST_EMAIL_RE = re.compile(r"^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$")
 RUNTIME_DATA_FILES = ("server_data.json", "client_data.json")
 
+# Public test vectors from the official NIP-44 specification (conversation key
+# and SHA-256 checksums of extended-prefix payload examples). These are not
+# secrets and are intentionally checked into tests/test_nip44.py.
+PUBLIC_TEST_VECTORS = {
+    "c41c775356fd92eadc63ff5a0dc1da211b268cbea22316767095b2871ea1412d",
+    "6d8c2810d1e870fbaa1f0a0937126cca837a15f9260e27060c331d70a3c0bc84",
+    "b7b4edb36ba92e267d322d56d9aebc22e7fa96ff52e3c12adc07f07a43cbc616",
+    "eeb7c7c5373894ea2c1547cfd3ccb15d5a0b2d619da852e5c79df792dcc9e435",
+}
+
 
 def redacted(match: re.Match[str]) -> str:
     text = match.group(0)
@@ -113,6 +123,8 @@ def scan_text(text: str, where: str, env_values: dict[str, str], markers: set[st
     problems: list[str] = []
     for label, regex in PATTERNS:
         for m in regex.finditer(text):
+            if label == "64-hex literal" and m.group(0).lower() in PUBLIC_TEST_VECTORS:
+                continue
             line_no = text.count("\n", 0, m.start()) + 1
             problems.append(f"{where}:{line_no}: {label} {redacted(m)}")
     for key, value in env_values.items():

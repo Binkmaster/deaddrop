@@ -2,6 +2,38 @@
 
 All notable changes to this project are documented here.
 
+## [0.3.0] — 2027-01-01
+
+Consolidated transport core + NIP-44 v2 encryption.
+
+### Added
+
+- `deaddrop/nip44.py`: independent NIP-44 v2 implementation (secp256k1 ECDH,
+  HKDF-SHA256 conversation/message keys, 2/6-byte length padding, ChaCha20,
+  HMAC-SHA256, versioned base64 payload). Verified against the official inline
+  vector and the 65535/65536/65537-byte extended-prefix checksum vectors.
+- `deaddrop/crypto.py` now seals/unseals with NIP-44 v2 (no more NIP-04-style
+  AES-CBC).
+- `deaddrop/relay.py`: shared `RelayPool` transport core — persistent websocket
+  links, subscription filters, fan-out publishing with bounded outboxes,
+  optional OK summary (confirmed/rejected/unconfirmed), cross-relay event-id
+  dedupe, author pinning, signature verification, expiring quarantine.
+- `deaddrop/identity.py`: shared strict key loading (`load_or_create_key`,
+  `require_pubkey`).
+- `deaddrop/stream.py`: reliable ordered flow-controlled stream moved here from
+  Janus so the library owns transport reliability (tests included).
+- End-to-end integration test over an in-process NIP-01 WebSocket relay with
+  NIP-44 payloads.
+
+### Changed
+
+- `DeadDropServer` / `DeadDropClient` use `RelayPool` and shared identity
+  helpers instead of bespoke websocket loops and local key parsing.
+- `deaddrop.storage` gained `parse_int_env` and `mark_bad`/`mark_good`
+  aliases used by the shared pool.
+- Hermes/Mercury and Janus now depend on this package for verification,
+  cryptography, identity, storage, relay pooling and (Janus) stream reliability.
+
 ## [0.2.0] — 2027-01-01
 
 Security and reliability follow-up from an independent review.

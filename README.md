@@ -43,11 +43,13 @@ v1|uuid|short_key|payload_b64
 - `payload_b64`: URL-safe base64 (unpadded) of the payload bytes
 
 With `DEADDROP_ENCRYPT=true` (the default), the payload bytes are the ASCII
-ciphertext from the pinned-key encryption helpers in `deaddrop/crypto.py`
-(NIP-04-style ECDH + AES-CBC on top of the two Nostr keys); with encryption
-off the payload bytes are raw UTF-8. Both endpoints must agree on the setting.
-The variable is parsed strictly: an unrecognized value aborts startup rather
-than silently falling back to plaintext.
+UTF-8 payload from **NIP-44 v2** encryption (`deaddrop/crypto.py` ->
+`deaddrop/nip44.py`: secp256k1 ECDH, HKDF-SHA256, padded plaintext, ChaCha20,
+HMAC-SHA256, per-message 32-byte nonce). The implementation is verified
+against the official NIP-44 v2 inline and extended-prefix test vectors; with
+encryption off the payload bytes are raw UTF-8. Both endpoints must agree on
+the setting. The variable is parsed strictly: an unrecognized value aborts
+startup rather than silently falling back to plaintext.
 
 Replies are kind-1 Nostr events signed by the server key, carry an
 `["e", <request_event_id>]` tag linking them to the request, and reuse the
@@ -58,11 +60,15 @@ signature before doing anything else.
 
 | Path | Purpose |
 |---|---|
-| `deaddrop/protocol.py` | envelope parsing/formatting and validation (stdlib only) |
-| `deaddrop/storage.py` | atomic JSON/`.env` helpers, `JsonStore`, `RelayHealth` |
-| `deaddrop/crypto.py` | seal/unseal payloads between the pinned keypairs |
+| `deaddrop/protocol.py` | DeadDrop envelope parsing/formatting/validation (stdlib only) |
+| `deaddrop/nip44.py` | standalone NIP-44 v2 implementation (offline test vectors) |
+| `deaddrop/crypto.py` | `seal`/`unseal` wrappers over NIP-44 v2 |
 | `deaddrop/nostr_verify.py` | event ID + Schnorr signature verification |
-| `deaddrop/server.py` | `DeadDropServer` daemon and relay workers |
+| `deaddrop/identity.py` | shared strict keypair loading/persisting helpers |
+| `deaddrop/storage.py` | atomic JSON/`.env` helpers, `JsonStore`, expiring `RelayHealth` |
+| `deaddrop/relay.py` | shared `RelayPool`: persistent relay links, fan-out publish, OK tracking, dedupe, quarantine |
+| `deaddrop/stream.py` | shared reliable ordered byte stream (`StreamEndpoint`) used by Janus |
+| `deaddrop/server.py` | `DeadDropServer` daemon |
 | `deaddrop/cli.py` | server CLI entry point |
 | `deaddrop/client.py` | synchronous `DeadDropClient` API + CLI |
 | `server.py`, `client.py` | root CLI entry points |
@@ -189,10 +195,10 @@ Other notes:
   aborts startup instead of silently resetting replay/idempotency state.
 - **Relay quarantine expires:** failed relays are retried automatically with
   exponential backoff (default 900s doubling to a 3600s cap).
-- **Encryption helper is NIP-04-style legacy** (ECDH + AES-CBC). Event
-  signatures authenticate both endpoints so a relay cannot tamper with a
-  ciphertext, but NIP-44 is the modern replacement if you need standards
-  compatibility or stronger primitives.
+- **Payload encryption is NIP-44 v2** (authenticated per-message key from
+  secp256k1 ECDH + HKDF + ChaCha20 + HMAC). There is still no forward secrecy:
+  long-lived identity keys protect all messages, so a compromised key exposes
+  previously recorded ciphertexts.
 - **One-shot by design.** There is no offline inbox; the server caches one
   reply per logical `uuid` for the request freshness window so retries are
   safe, then forgets it.

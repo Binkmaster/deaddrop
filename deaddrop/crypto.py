@@ -1,22 +1,22 @@
-"""Payload confidentiality helpers built on the pinned Nostr keypairs.
+"""Payload sealing between the pinned peer keypairs (NIP-44 v2).
 
-Uses the ``nostr`` package's NIP-04-style ECDH + AES-CBC helpers for
-compatibility with the pinned two-party trust model. Because both endpoints
-are fixed public keys and every Nostr event is Schnorr-signed, a relay cannot
-tamper with a ciphertext without failing signature verification. For new
-deployments, NIP-44 is the modern replacement for this envelope.
+Every Nostr event is Schnorr-signed and both peers are pinned, so a relay
+cannot forge or alter a frame without failing signature verification; NIP-44
+adds authenticated encryption with a per-message key.
 """
 
 from __future__ import annotations
 
 from nostr.key import PrivateKey
 
+from . import nip44
+
 
 def seal(priv: PrivateKey, peer_pubkey_hex: str, plaintext: str) -> str:
-    """Encrypt ``plaintext`` to ``peer_pubkey_hex``; returns ASCII ciphertext."""
-    return priv.encrypt_message(plaintext, peer_pubkey_hex)
+    """Encrypt ``plaintext`` to ``peer_pubkey_hex`` using NIP-44 v2."""
+    return nip44.encrypt(plaintext, priv, peer_pubkey_hex)
 
 
 def unseal(priv: PrivateKey, peer_pubkey_hex: str, ciphertext: str) -> str:
-    """Decrypt ciphertext from ``peer_pubkey_hex``; raises on bad input."""
-    return priv.decrypt_message(ciphertext, peer_pubkey_hex)
+    """Decrypt a NIP-44 v2 payload from ``peer_pubkey_hex``."""
+    return nip44.decrypt(ciphertext, priv, peer_pubkey_hex)

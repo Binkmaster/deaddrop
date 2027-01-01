@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deaddrop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Two-party dead-drop messaging over public Nostr relays"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
+    "cryptography==45.0.6",
     "nostr==0.0.2",
     "python-dotenv==1.1.1",
     "websockets==15.0.1",

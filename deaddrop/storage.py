@@ -83,6 +83,27 @@ def parse_bool_env(
     )
 
 
+def parse_int_env(
+    name: str,
+    *,
+    default: int,
+    minimum: int = 0,
+    maximum: int = 2**31 - 1,
+    environ: dict[str, str] | None = None,
+) -> int:
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name}={raw!r} must be an integer") from exc
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name}={value} must be between {minimum} and {maximum}")
+    return value
+
+
 def upsert_env(env_path: str | os.PathLike[str], key: str, value: str) -> bool:
     env_path = Path(env_path)
     lines: list[str] = []
@@ -240,6 +261,10 @@ class RelayHealth:
         self.data["bad_relays"] = sorted(self.bad_relays)
         self.data["relay_health"] = self.relay_health
         self.save()
+
+    # Short aliases used by deaddrop.relay.RelayPool and Janus.
+    mark_bad = mark_relay_bad
+    mark_good = mark_relay_good
 
 
 BAD_NOTICE_WORDS = (

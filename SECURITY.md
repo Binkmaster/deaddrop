@@ -40,9 +40,10 @@ guarantees are summarised below; see `README.md` for usage.
 
 ## Known limitations
 
-- Payload encryption uses the legacy NIP-04-style ECDH + AES-CBC helpers from
-  `nostr==0.0.2` for compatibility. Auth comes from the Nostr event signature
-  over the ciphertext. Migrating to NIP-44 is a planned improvement.
+- Payload encryption uses the NIP-44 v2 scheme implemented in
+  `deaddrop/nip44.py` (verified against official test vectors). There is no
+  forward secrecy: long-lived identity keys protect all messages, so a
+  compromised key exposes recorded ciphertexts.
 - Handlers with external side effects are at-least-once if the process
   crashes mid-handler before the reply is cached; handlers should treat
   `meta["uuid"]` as an idempotency key.

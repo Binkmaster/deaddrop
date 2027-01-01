@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import tempfile
@@ -29,34 +30,66 @@ def to_dict(ev: Event) -> dict:
     }
 
 
-class FakeRelay:
-    def __init__(self, responder):
-        self.responder = responder
-        self.sub_id = None
-        self.inbox: list[str] = []
+class FakePool:
+    """Stand-in for deaddrop.relay.RelayPool used to drive client tests."""
 
-    async def __aenter__(self):
-        return self
+    responder = None
+    last = None
 
-    async def __aexit__(self, *exc):
-        return False
+    def __init__(
+        self,
+        relays,
+        *,
+        on_event=None,
+        subscribe_filter=None,
+        require_author=None,
+        verify_events=True,
+        debug=False,
+        name="",
+        health=None,
+        **kwargs,
+    ):
+        self.relays = relays
+        self.on_event = on_event
+        self.require_author = require_author
+        self.published = []
+        self.stopped = False
+        FakePool.last = self
 
-    async def send(self, raw: str):
-        msg = json.loads(raw)
-        if msg[0] == "REQ":
-            self.sub_id = msg[1]
-        elif msg[0] == "EVENT":
-            for response in self.responder(self.sub_id, msg[1]):
-                self.inbox.append(json.dumps(response))
+    async def start(self):
+        pass
 
-    async def recv(self):
-        if self.inbox:
-            return self.inbox.pop(0)
-        await asyncio.sleep(5)
+    async def stop(self):
+        self.stopped = True
+
+    async def wait_ready(self, timeout=5.0, min_links=1):
+        return True
+
+    async def publish(self, event, *, wait_ok_timeout=0.0):
+        self.published.append(event)
+        if FakePool.responder is not None:
+            result = FakePool.responder(self, event)
+            if inspect.isawaitable(result):
+                await result
+        return {
+            "queued": list(self.relays),
+            "confirmed": [],
+            "rejected": [],
+            "unconfirmed": [],
+            "failed": [],
+        }
+
+    async def deliver(self, ev: dict):
+        assert self.on_event is not None
+        result = self.on_event(ev, "wss://relay.example.com")
+        if inspect.isawaitable(result):
+            await result
 
 
 class TestClient(unittest.TestCase):
     def setUp(self):
+        FakePool.responder = None
+        FakePool.last = None
         self.td = tempfile.TemporaryDirectory()
         self.dir = Path(self.td.name)
         self.client_key = PrivateKey()
@@ -87,7 +120,9 @@ class TestClient(unittest.TestCase):
         os.chmod(self.env, 0o600)
 
     def _client(self, **kwargs):
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            client_mod, "RelayPool", FakePool
+        ):
             return DeadDropClient(
                 debug=False,
                 env_file=self.env,
@@ -105,8 +140,8 @@ class TestClient(unittest.TestCase):
         override_pub=None,
         short_key_override=None,
     ):
-        def responder(sub_id, request_ev):
-            msg = protocol.parse_message(request_ev["content"])
+        def responder(pool, request_ev):
+            msg = protocol.parse_message(request_ev.content)
             if encrypt:
                 text = crypto.unseal(
                     self.server_key,
@@ -131,22 +166,22 @@ class TestClient(unittest.TestCase):
                 public_key=override_pub or self.server_key.public_key.hex(),
                 created_at=int(time.time()),
                 kind=1,
-                tags=[["e", request_ev["id"]]],
+                tags=[["e", request_ev.id]],
             )
             (signer or self.server_key).sign_event(ev)
-            return [
-                ["OK", request_ev["id"], True, ""],
-                ["EVENT", sub_id, to_dict(ev)],
-            ]
+            return pool.deliver(to_dict(ev))
 
         return responder
 
+    def _send(self, client, text, **kwargs):
+        with mock.patch.object(client_mod, "RelayPool", FakePool), \
+             mock.patch.dict(os.environ, {}, clear=True):
+            return client.send_text(text, **kwargs)
+
     def test_encrypted_roundtrip(self):
         client = self._client(retries=1, timeout=2)
-        relay = FakeRelay(self._responder())
-        with mock.patch.object(client_mod.websockets, "connect", return_value=relay), \
-             mock.patch.dict(os.environ, {}, clear=True):
-            reply = client.send_text("ping", message_id="msg-1")
+        FakePool.responder = self._responder()
+        reply = self._send(client, "ping", message_id="msg-1")
         self.assertEqual(reply, "pong:ping")
         stored = json.loads(self.data_file.read_text())
         self.assertIn("msg-1", stored["burned_requests"])
@@ -155,13 +190,16 @@ class TestClient(unittest.TestCase):
         self.assertNotIn("payload_b64", record)
         self.assertEqual(record["attempt_number"], 1)
         self.assertEqual(record["user_uuid"], "msg-1")
-        with mock.patch.dict(os.environ, {}, clear=True):
+        self.assertEqual(record["relay"], "wss://relay.example.com")
+        with mock.patch.object(client_mod, "RelayPool", FakePool), \
+             mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
                 client.send_text("again", message_id="msg-1")
 
     def test_retain_replies_opt_in(self):
         self.env.write_text(self.env.read_text() + "DEADDROP_RETAIN_REPLIES=true\n")
-        with mock.patch.dict(os.environ, {"DEADDROP_RETAIN_REPLIES": "true"}, clear=False):
+        with mock.patch.dict(os.environ, {"DEADDROP_RETAIN_REPLIES": "true"}, clear=False), \
+             mock.patch.object(client_mod, "RelayPool", FakePool):
             client = DeadDropClient(
                 debug=False,
                 env_file=self.env,
@@ -170,8 +208,8 @@ class TestClient(unittest.TestCase):
                 retries=1,
                 timeout=2,
             )
-        relay = FakeRelay(self._responder())
-        with mock.patch.object(client_mod.websockets, "connect", return_value=relay), \
+        FakePool.responder = self._responder()
+        with mock.patch.object(client_mod, "RelayPool", FakePool), \
              mock.patch.dict(os.environ, {"DEADDROP_RETAIN_REPLIES": "true"}, clear=False):
             self.assertEqual(client.send_text("ping", message_id="msg-1b"), "pong:ping")
         stored = json.loads(self.data_file.read_text())
@@ -181,62 +219,59 @@ class TestClient(unittest.TestCase):
     def test_plaintext_roundtrip(self):
         self._write_env(encrypt=False)
         client = self._client(retries=1, timeout=2)
-        relay = FakeRelay(self._responder(encrypt=False))
-        with mock.patch.object(client_mod.websockets, "connect", return_value=relay), \
-             mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(client.send_text("ping", message_id="msg-2"), "pong:ping")
+        FakePool.responder = self._responder(encrypt=False)
+        self.assertEqual(self._send(client, "ping", message_id="msg-2"), "pong:ping")
 
     def test_validation_errors(self):
         client = self._client()
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.object(client_mod, "RelayPool", FakePool), \
+             mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
                 client.send_text("x", message_id="bad id")
             with self.assertRaises(ValueError):
                 client.send_text("x", message_id="bad|id")
 
     def test_rejects_wrong_short_key(self):
-        client = self._client(retries=1, timeout=0.2)
-        relay = FakeRelay(self._responder(short_key_override="ZZZZZZZZZZZZ"))
-        with mock.patch.object(client_mod.websockets, "connect", return_value=relay), \
-             mock.patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(client.send_text("ping", message_id="msg-3"))
+        client = self._client(retries=1, timeout=0.05)
+        FakePool.responder = self._responder(short_key_override="ZZZZZZZZZZZZ")
+        self.assertIsNone(self._send(client, "ping", message_id="msg-3"))
 
     def test_rejects_forged_signature(self):
-        client = self._client(retries=1, timeout=0.2)
-        relay = FakeRelay(
-            self._responder(
-                signer=self.attacker, override_pub=self.server_key.public_key.hex()
-            )
+        client = self._client(retries=1, timeout=0.05)
+        FakePool.responder = self._responder(
+            signer=self.attacker, override_pub=self.server_key.public_key.hex()
         )
-        with mock.patch.object(client_mod.websockets, "connect", return_value=relay), \
-             mock.patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(client.send_text("ping", message_id="msg-4"))
+        self.assertIsNone(self._send(client, "ping", message_id="msg-4"))
 
     def test_retry_uses_fresh_identity(self):
-        client = self._client(retries=2, timeout=0.2)
-        seen = []
+        client = self._client(retries=2, timeout=0.05)
+        calls = []
 
-        def responder(sub_id, request_ev):
-            msg = protocol.parse_message(request_ev["content"])
-            seen.append((msg["user_uuid"], msg["short_key"]))
-            if len(seen) == 1:
-                return [["OK", request_ev["id"], True, ""]]
-            return self._responder()(sub_id, request_ev)
+        def responder(pool, request_ev):
+            calls.append(request_ev)
+            if len(calls) == 1:
+                return None  # no reply on attempt 1
+            return self._responder()(pool, request_ev)
 
-        relays = [FakeRelay(responder) for _ in range(4)]
-        with mock.patch.object(client_mod.websockets, "connect", side_effect=relays), \
+        FakePool.responder = responder
+        with mock.patch.object(client_mod, "RelayPool", FakePool), \
              mock.patch.object(client_mod.time, "sleep"), \
              mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(client.send_text("ping", message_id="msg-5"), "pong:ping")
-        self.assertEqual(len(seen), 2)
-        # Logical UUID stays stable so the server can replay idempotently;
-        # only the one-time short key rotates.
-        self.assertEqual(seen[0][0], "msg-5")
-        self.assertEqual(seen[1][0], "msg-5")
-        self.assertNotEqual(seen[0][1], seen[1][1])
+        self.assertEqual(len(calls), 2)
+        parsed1 = protocol.parse_message(calls[0].content)
+        parsed2 = protocol.parse_message(calls[1].content)
+        self.assertEqual(parsed1["user_uuid"], "msg-5")
+        self.assertEqual(parsed2["user_uuid"], "msg-5")
+        self.assertNotEqual(parsed1["short_key"], parsed2["short_key"])
+        stored = json.loads(self.data_file.read_text())
+        self.assertEqual(
+            stored["received_messages"]["msg-5"]["attempt_number"], 2
+        )
 
     def test_invalid_encrypt_value_raises(self):
-        with mock.patch.dict(os.environ, {"DEADDROP_ENCRYPT": "enabled"}, clear=False):
+        with mock.patch.dict(os.environ, {"DEADDROP_ENCRYPT": "enabled"}, clear=False), \
+             mock.patch.object(client_mod, "RelayPool", FakePool):
             with self.assertRaises(ValueError):
                 DeadDropClient(
                     env_file=self.env,
@@ -249,7 +284,8 @@ class TestClient(unittest.TestCase):
         self.env.write_text(
             f"CLIENT_PRIVATE_KEY={bad}\nSERVER_PUBLIC_KEY={self.server_key.public_key.hex()}\n"
         )
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(client_mod, "RelayPool", FakePool):
             with self.assertRaises(ValueError):
                 DeadDropClient(
                     env_file=self.env,
@@ -260,7 +296,8 @@ class TestClient(unittest.TestCase):
 
     def test_corrupt_state_file_fails_closed(self):
         self.data_file.write_text("{not json")
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(client_mod, "RelayPool", FakePool):
             with self.assertRaises(RuntimeError):
                 DeadDropClient(
                     env_file=self.env,
@@ -270,7 +307,8 @@ class TestClient(unittest.TestCase):
 
     def test_missing_server_key_raises_after_writing_client_keys(self):
         self.env.write_text(f"CLIENT_PRIVATE_KEY={self.client_key.hex()}\n")
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(client_mod, "RelayPool", FakePool):
             with self.assertRaises(ValueError):
                 DeadDropClient(
                     env_file=self.env,

@@ -11,7 +11,7 @@ Wire format (``|``-separated, no spaces)::
   the reply so replies cannot be replayed against another request
 - ``payload_b64``: URL-safe base64 (unpadded) of the payload bytes. When
   payload encryption is enabled the bytes are the ASCII ciphertext from the
-  NIP-04-style helper in :mod:`deaddrop.crypto`; otherwise plaintext UTF-8.
+  NIP-44 v2 helper in :mod:`deaddrop.crypto`; otherwise plaintext UTF-8.
 
 Requests and replies use the same envelope; the direction is determined by
 who signed the Nostr event.
