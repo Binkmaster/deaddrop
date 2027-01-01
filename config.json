@@ -1,0 +1,14 @@
+{
+  "relays": [
+    "wss://relay.nostr.nu",
+    "wss://nostr.wine",
+    "wss://relay.orangepill.dev",
+    "wss://relay.nostr.band",
+    "wss://nostr.hifish.org",
+    "wss://puravida.nostr.land",
+    "wss://nos.lol",
+    "wss://nostr.fmt.wiz.biz",
+    "wss://nostr.mutinywallet.com",
+    "wss://relay.damus.io"
+  ]
+}

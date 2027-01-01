@@ -1,0 +1,22 @@
+# Secrets and local runtime state — never commit these
+.env
+.env.*
+!.env.example
+server_data.json
+client_data.json
+*.db
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
